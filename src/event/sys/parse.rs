@@ -100,6 +100,7 @@ fn parse_event_impl(
                         Some(raw_mode) => parse_csi_impl(buffer, Some(raw_mode)),
                         None => parse_csi(buffer),
                     },
+                    b']' => parse_osc(buffer),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event_impl(&buffer[1..], input_available, raw_mode).map(
                         |event_option| {
@@ -258,6 +259,39 @@ fn parse_csi_impl(buffer: &[u8], raw_mode: Option<bool>) -> io::Result<Option<In
     };
 
     Ok(input_event.map(InternalEvent::Event))
+}
+
+/// Largest OSC payload accepted before an unterminated sequence is dropped as
+/// malformed. Bounds what a terminator-less sequence can pin in the read buffer.
+const OSC_PAYLOAD_MAX: usize = 1024 * 1024;
+
+/// Parses an OSC sequence (`ESC ] payload BEL` or `ESC ] payload ESC \`).
+///
+/// Ok(None) -> the terminator has not arrived yet, wait for more bytes.
+/// The read loop appends one byte at a time and clears the buffer after each
+/// event, so a terminator can only appear at the tail: BEL as the last byte,
+/// or ST (`ESC \`) as the last two. An `ESC` anywhere else is payload.
+pub(crate) fn parse_osc(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    assert!(buffer.starts_with(b"\x1B]")); // ESC ]
+
+    let payload = &buffer[2..];
+    match payload.last() {
+        Some(b'\x07') => osc_event(&payload[..payload.len() - 1]),
+        Some(b'\\') if payload.len() >= 2 && payload[payload.len() - 2] == b'\x1B' => {
+            osc_event(&payload[..payload.len() - 2])
+        }
+        _ => {
+            if payload.len() > OSC_PAYLOAD_MAX {
+                return Err(could_not_parse_event_error());
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn osc_event(payload: &[u8]) -> io::Result<Option<InternalEvent>> {
+    let payload = std::str::from_utf8(payload).map_err(|_| could_not_parse_event_error())?;
+    Ok(Some(InternalEvent::Event(Event::Osc(payload.to_owned()))))
 }
 
 pub(crate) fn next_parsed<T>(iter: &mut dyn Iterator<Item = &str>) -> io::Result<T>
@@ -962,6 +996,101 @@ mod tests {
                 KeyCode::Char('H'),
                 KeyModifiers::ALT | KeyModifiers::SHIFT
             )))),
+        );
+    }
+
+    #[test]
+    fn test_osc_bel_terminated() {
+        assert_eq!(
+            parse_event(b"\x1B]10;rgb:ff/ff/ff\x07", false).unwrap(),
+            Some(InternalEvent::Event(Event::Osc(
+                "10;rgb:ff/ff/ff".to_owned()
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_osc_st_terminated() {
+        assert_eq!(
+            parse_event(b"\x1B]5522;type=read:status=OK:pw=abc\x1B\\", false).unwrap(),
+            Some(InternalEvent::Event(Event::Osc(
+                "5522;type=read:status=OK:pw=abc".to_owned()
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_osc_incomplete() {
+        // No terminator yet: wait for more bytes, do not leak key presses (#834).
+        assert_eq!(parse_event(b"\x1B]", false).unwrap(), None);
+        assert_eq!(parse_event(b"\x1B]5", false).unwrap(), None);
+        assert_eq!(parse_event(b"\x1B]10;rgb:ff", false).unwrap(), None);
+        // Trailing ESC: possible ST split across reads.
+        assert_eq!(parse_event(b"\x1B]0;title\x1B", false).unwrap(), None);
+    }
+
+    #[test]
+    fn test_osc_esc_in_payload() {
+        assert_eq!(
+            parse_event(b"\x1B]0;ti\x1Bxle\x07", false).unwrap(),
+            Some(InternalEvent::Event(Event::Osc("0;ti\x1Bxle".to_owned()))),
+        );
+    }
+
+    #[test]
+    fn test_osc_invalid_utf8() {
+        assert!(parse_event(b"\x1B]0;\xFF\x07", false).is_err());
+    }
+
+    #[test]
+    fn test_osc_payload_over_max() {
+        let mut buffer = b"\x1B]".to_vec();
+        buffer.extend(std::iter::repeat_n(b'a', OSC_PAYLOAD_MAX + 1));
+        assert!(parse_event(&buffer, false).is_err());
+    }
+
+    fn collect(chunks: &[&[u8]]) -> Vec<InternalEvent> {
+        let mut parser = Parser::default();
+        let last = chunks.len() - 1;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            parser.advance(chunk, idx != last);
+        }
+        parser.collect()
+    }
+
+    #[test]
+    fn test_osc_event_then_key() {
+        assert_eq!(
+            collect(&[b"\x1B]10;rgb:ff/ff/ff\x07a"]),
+            vec![
+                InternalEvent::Event(Event::Osc("10;rgb:ff/ff/ff".to_owned())),
+                InternalEvent::Event(Event::Key(KeyCode::Char('a').into())),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_osc_st_split_across_reads() {
+        assert_eq!(
+            collect(&[b"\x1B]0;tit", b"le\x1B", b"\\x"]),
+            vec![
+                InternalEvent::Event(Event::Osc("0;title".to_owned())),
+                InternalEvent::Event(Event::Key(KeyCode::Char('x').into())),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_osc_payload_spanning_reads() {
+        let mut sequence = b"\x1B]5522;".to_vec();
+        sequence.extend(std::iter::repeat_n(b'a', 4096));
+        sequence.push(b'\x07');
+        assert_eq!(
+            collect(&[&sequence[..2048], &sequence[2048..]]),
+            vec![InternalEvent::Event(Event::Osc(format!(
+                "5522;{}",
+                "a".repeat(4096)
+            )))],
         );
     }
 
