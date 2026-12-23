@@ -97,16 +97,25 @@ impl EventSource for UnixInternalEventSource {
                             match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(read_count) => {
                                     if read_count > 0 {
-                                        self.parser.advance(
-                                            &self.tty_buffer[..read_count],
-                                            read_count == TTY_BUFFER_SIZE,
-                                        );
+                                        // More data may already be on its way within
+                                        // this drain: only reaching WouldBlock below
+                                        // decides a lone ESC is a keypress, so a
+                                        // sequence split across reads is not leaked
+                                        // as keys.
+                                        self.parser.advance(&self.tty_buffer[..read_count], true);
                                     }
                                 }
                                 Err(e) => {
                                     // No more data to read at the moment. We will receive another
                                     // event
                                     if e.kind() == io::ErrorKind::WouldBlock {
+                                        // Drained: a buffered lone ESC is a keypress
+                                        // now; an incomplete sequence keeps waiting
+                                        // for its rest.
+                                        self.parser.flush();
+                                        if let Some(event) = self.parser.next() {
+                                            return Ok(Some(event));
+                                        }
                                         break;
                                     }
                                     // once more data is available to read.

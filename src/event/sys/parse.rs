@@ -1095,6 +1095,50 @@ mod tests {
     }
 
     #[test]
+    fn test_split_sequence_start_waits_for_the_drain() {
+        // A leading ESC at a read boundary is not a keypress while the drain
+        // may still deliver the rest of the sequence.
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", true);
+        assert!(parser.next().is_none());
+        parser.advance(b"]5522;type=read:status=DONE\x1B\\", true);
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Osc(
+                "5522;type=read:status=DONE".to_owned()
+            )))
+        );
+        assert!(parser.next().is_none());
+    }
+
+    #[test]
+    fn test_flush_resolves_a_lone_esc() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B", true);
+        assert!(parser.next().is_none());
+        parser.flush();
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
+        );
+    }
+
+    #[test]
+    fn test_flush_keeps_an_incomplete_sequence() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B]5522;type=read", true);
+        parser.flush();
+        assert!(parser.next().is_none());
+        parser.advance(b":status=DONE\x1B\\", true);
+        assert_eq!(
+            parser.next(),
+            Some(InternalEvent::Event(Event::Osc(
+                "5522;type=read:status=DONE".to_owned()
+            )))
+        );
+    }
+
+    #[test]
     fn test_alt_ctrl() {
         assert_eq!(
             parse_event(b"\x1B\x14", false).unwrap(),

@@ -141,10 +141,10 @@ impl EventSource for UnixInternalEventSource {
                 loop {
                     let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
                     if read_count > 0 {
-                        self.parser.advance(
-                            &self.tty_buffer[..read_count],
-                            read_count == TTY_BUFFER_SIZE,
-                        );
+                        // Only a drained read (read_count == 0 below) decides a
+                        // lone ESC is a keypress, so a sequence split across
+                        // reads is not leaked as keys.
+                        self.parser.advance(&self.tty_buffer[..read_count], true);
                     }
 
                     if let Some(event) = self.parser.next() {
@@ -152,6 +152,9 @@ impl EventSource for UnixInternalEventSource {
                     }
 
                     if read_count == 0 {
+                        // Drained: a buffered lone ESC is a keypress now; an
+                        // incomplete sequence keeps waiting for its rest.
+                        self.parser.flush();
                         break;
                     }
                 }
