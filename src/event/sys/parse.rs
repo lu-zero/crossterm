@@ -1139,6 +1139,22 @@ mod tests {
     }
 
     #[test]
+    fn test_oversized_osc_is_discarded_without_leaking() {
+        let mut parser = Parser::default();
+        let mut sequence = b"\x1B]".to_vec();
+        sequence.extend(std::iter::repeat_n(b'a', OSC_PAYLOAD_MAX + 16));
+        sequence.push(b'\x07');
+        sequence.push(b'x');
+        parser.advance(&sequence, true);
+        // The overflowed payload is swallowed up to its terminator; only the
+        // key after it is delivered, none of the payload leaks as keys.
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![InternalEvent::Event(Event::Key(KeyCode::Char('x').into()))]
+        );
+    }
+
+    #[test]
     fn test_alt_ctrl() {
         assert_eq!(
             parse_event(b"\x1B\x14", false).unwrap(),
@@ -1899,6 +1915,11 @@ pub(crate) struct Parser {
     /// must remain after the sequence when it eventually becomes an event. The index is adjusted
     /// when callers consume events before the buffered sequence.
     buffer_event_position: usize,
+    /// Swallowing an oversized OSC payload up to its own terminator, so its
+    /// bytes never leak into the application as keys.
+    discarding: bool,
+    /// The last swallowed byte was ESC: the next one may be ST's `\`.
+    discard_esc: bool,
 }
 
 impl Default for Parser {
@@ -1922,6 +1943,8 @@ impl Default for Parser {
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
             buffer_event_position: 0,
+            discarding: false,
+            discard_esc: false,
         }
     }
 }
@@ -1941,6 +1964,11 @@ impl Parser {
     fn advance_impl(&mut self, buffer: &[u8], more: bool, raw_mode: Option<bool>) {
         for (idx, byte) in buffer.iter().enumerate() {
             let more = idx + 1 < buffer.len() || more;
+
+            if self.discarding {
+                self.discard_byte(*byte);
+                continue;
+            }
 
             if self.buffer.is_empty() {
                 self.buffer_event_position = self.internal_events.len();
@@ -1963,9 +1991,32 @@ impl Parser {
                 Err(_) => {
                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
                     // Clear the buffer and continue with another sequence.
+                    if self.buffer.starts_with(b"\x1B]") && self.buffer.len() > OSC_PAYLOAD_MAX + 2
+                    {
+                        // An OSC payload past the cap: the rest of that sequence
+                        // must not leak as keys, so swallow up to its terminator.
+                        self.discarding = true;
+                    }
                     self.buffer.clear();
                 }
             }
+        }
+    }
+
+    /// Swallow one byte of a discarded OSC payload, up to and including its
+    /// BEL or ST terminator.
+    fn discard_byte(&mut self, byte: u8) {
+        match byte {
+            b'\x07' => {
+                self.discarding = false;
+                self.discard_esc = false;
+            }
+            b'\x1B' => self.discard_esc = true,
+            b'\\' if self.discard_esc => {
+                self.discarding = false;
+                self.discard_esc = false;
+            }
+            _ => self.discard_esc = false,
         }
     }
 
